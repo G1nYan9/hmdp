@@ -1,5 +1,6 @@
 package com.hmdp.service.impl;
 
+import cn.hutool.core.bean.BeanUtil;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.VoucherOrder;
@@ -13,12 +14,19 @@ import org.redisson.api.RLock;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.stream.Consumer;
+import org.springframework.data.redis.connection.stream.ReadOffset;
+import org.springframework.data.redis.connection.stream.StreamOffset;
+import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -50,7 +58,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         SECKILL_SCRIPT.setResultType(Long.class);
     }
 
-    private BlockingQueue<VoucherOrder> orderTasks = new ArrayBlockingQueue<>(1024*1024);
     private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
 
     @PostConstruct
@@ -60,22 +67,90 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     private IVoucherOrderService proxy;
 
+
     private class VoucherOrderHandler implements Runnable {
+        String queueName="stream.orders";
         @Override
         public void run() {
             while(true){
                 try{
-                    //1.获取队列中的订单信息
-                    VoucherOrder voucherOrder = orderTasks.take();
-                    //2.创建订单
+                    //1.获取消息队列中的订单信息
+                    List<MapRecord<String,Object,Object>> list =  stringRedisTemplate.opsForStream().read(
+                            Consumer.from("g1","c1"),
+                            StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
+                            StreamOffset.create(queueName, ReadOffset.lastConsumed())
+                    )
+                    //2.判断消息是否获取成功
+                    if(list.isEmpty()|| list == null) {
+                        //2.1如果获取失败，说明没有消息，继续下一次循环
+                        continue;
+                    }
+                    //2.2如果获取成功，可以下单
+                    //解析消息中的订单信息
+                    MapRecord<String,Object,Object> record = list.get(0);
+                    Map<Object,Object> values = record.getValue();
+                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values,new VoucherOrder(),true);
                     handleVoucherOrder(voucherOrder);
+                    //3.ACK确认
+                    stringRedisTemplate.opsForStream().acknowledge(queueName,"g1",record.getId());
                 }catch(InterruptedException e){
-                   log.error("订单处理异常",e);
+                    log.error("订单处理异常",e);
+                    handlePendingList();
                 }
             }
+        }
 
+        private void handlePendingList(){
+            while(true){
+                try{
+                    //1.获取pending-list中的订单信息
+                    List<MapRecord<String,Object,Object>> list =  stringRedisTemplate.opsForStream().read(
+                            Consumer.from("g1","c1"),
+                            StreamReadOptions.empty().count(1),
+                            StreamOffset.create(queueName, ReadOffset.from("0"))
+                    )
+                    //2.判断消息是否获取成功
+                    if(list.isEmpty()|| list == null) {
+                        //2.1如果获取失败，说明pending-list没有异常消息，结束循环
+                        break;
+                    }
+                    //2.2如果获取成功，可以下单
+                    //解析消息中的订单信息
+                    MapRecord<String,Object,Object> record = list.get(0);
+                    Map<Object,Object> values = record.getValue();
+                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values,new VoucherOrder(),true);
+                    handleVoucherOrder(voucherOrder);
+                    //3.ACK确认
+                    stringRedisTemplate.opsForStream().acknowledge(queueName,"g1",record.getId());
+                }catch(InterruptedException e){
+                    log.error("处理pending-list异常",e);
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException e1) {
+                        e1.printStackTrace();
+                    }
+                }
+            }
         }
     }
+
+//    private BlockingQueue<VoucherOrder> orderTasks = new ArrayBlockingQueue<>(1024*1024);
+//    private class VoucherOrderHandler implements Runnable {
+//        @Override
+//        public void run() {
+//            while(true){
+//                try{
+//                    //1.获取队列中的订单信息
+//                    VoucherOrder voucherOrder = orderTasks.take();
+//                    //2.创建订单
+//                    handleVoucherOrder(voucherOrder);
+//                }catch(InterruptedException e){
+//                   log.error("订单处理异常",e);
+//                }
+//            }
+//
+//        }
+//    }
 
     private void handleVoucherOrder(VoucherOrder voucherOrder){
         //1.获取用户id
@@ -99,12 +174,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     public Result seckillVoucher(Long voucherId) {
         //获取当前用户id
         Long userId= UserHolder.getUser().getId();
+        //获取订单id
+        long orderId=redisIdWorker.nextId("order");
         //1.执行lua脚本
         Long result = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
                 voucherId.toString(),
-                userId.toString()
+                userId.toString(),String.valueOf(orderId)
         );
         int r=result.intValue();
         //2.判断返回结果是否为0
@@ -114,7 +191,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         }
         //2.2为0，有资格，并保存相关信息到阻塞队列
         VoucherOrder voucherOrder = new VoucherOrder();
-        long orderId=redisIdWorker.nextId("order");
         //设置订单信息
         voucherOrder.setId(orderId);
         voucherOrder.setUserId(userId);
@@ -127,6 +203,38 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         //4.返回订单id
         return Result.ok(orderId);
     }
+
+//    public Result seckillVoucher(Long voucherId) {
+//        //获取当前用户id
+//        Long userId= UserHolder.getUser().getId();
+//        //1.执行lua脚本
+//        Long result = stringRedisTemplate.execute(
+//                SECKILL_SCRIPT,
+//                Collections.emptyList(),
+//                voucherId.toString(),
+//                userId.toString()
+//        );
+//        int r=result.intValue();
+//        //2.判断返回结果是否为0
+//        if(r != 0) {
+//            //2.1不为0，没有资格
+//            return Result.fail(r==1?"库存不足" : "不能重复下单");
+//        }
+//        //2.2为0，有资格，并保存相关信息到阻塞队列
+//        VoucherOrder voucherOrder = new VoucherOrder();
+//        long orderId=redisIdWorker.nextId("order");
+//        //设置订单信息
+//        voucherOrder.setId(orderId);
+//        voucherOrder.setUserId(userId);
+//        voucherOrder.setVoucherId(voucherId);
+//        //将订单放入阻塞队列
+//        orderTasks.add(voucherOrder);
+//        //3.获取代理对象
+//        proxy=(IVoucherOrderService) AopContext.currentProxy();
+//
+//        //4.返回订单id
+//        return Result.ok(orderId);
+//    }
 
 
 
