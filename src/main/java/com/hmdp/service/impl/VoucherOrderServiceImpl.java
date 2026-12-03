@@ -10,6 +10,7 @@ import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
+import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +31,21 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+// Redisson
+import org.redisson.api.RedissonClient;
+
+// PostConstruct
+import javax.annotation.PostConstruct;
+
+// 事务管理
+import org.springframework.transaction.annotation.Transactional;
+
+// Redis Stream
+import org.springframework.data.redis.connection.stream.MapRecord;
+
+// Java 集合
+import java.util.List;
+
 /**
  * <p>
  *  服务实现类
@@ -39,6 +55,7 @@ import java.util.concurrent.Executors;
  * @since 2021-12-22
  */
 @Service
+@Slf4j
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
 
 
@@ -51,7 +68,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Autowired
     private RedissonClient redissonClient;
 
-    private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
+    private static final DefaultRedisScript<Long>  SECKILL_SCRIPT;
     static {
         SECKILL_SCRIPT = new DefaultRedisScript<>();
         SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
@@ -79,9 +96,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                             Consumer.from("g1","c1"),
                             StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
                             StreamOffset.create(queueName, ReadOffset.lastConsumed())
-                    )
+                    );
                     //2.判断消息是否获取成功
-                    if(list.isEmpty()|| list == null) {
+                    if(list == null || list.isEmpty()) {
                         //2.1如果获取失败，说明没有消息，继续下一次循环
                         continue;
                     }
@@ -93,7 +110,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     handleVoucherOrder(voucherOrder);
                     //3.ACK确认
                     stringRedisTemplate.opsForStream().acknowledge(queueName,"g1",record.getId());
-                }catch(InterruptedException e){
+                }catch(Exception e){
                     log.error("订单处理异常",e);
                     handlePendingList();
                 }
@@ -108,9 +125,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                             Consumer.from("g1","c1"),
                             StreamReadOptions.empty().count(1),
                             StreamOffset.create(queueName, ReadOffset.from("0"))
-                    )
+                    );
                     //2.判断消息是否获取成功
-                    if(list.isEmpty()|| list == null) {
+                    if(list == null || list.isEmpty()) {
                         //2.1如果获取失败，说明pending-list没有异常消息，结束循环
                         break;
                     }
@@ -122,7 +139,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     handleVoucherOrder(voucherOrder);
                     //3.ACK确认
                     stringRedisTemplate.opsForStream().acknowledge(queueName,"g1",record.getId());
-                }catch(InterruptedException e){
+                }catch(Exception e){
                     log.error("处理pending-list异常",e);
                     try {
                         Thread.sleep(20);
@@ -180,8 +197,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         Long result = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
-                voucherId.toString(),
-                userId.toString(),String.valueOf(orderId)
+                voucherId.toString(), userId.toString(),String.valueOf(orderId)
         );
         int r=result.intValue();
         //2.判断返回结果是否为0
@@ -189,14 +205,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             //2.1不为0，没有资格
             return Result.fail(r==1?"库存不足" : "不能重复下单");
         }
-        //2.2为0，有资格，并保存相关信息到阻塞队列
-        VoucherOrder voucherOrder = new VoucherOrder();
-        //设置订单信息
-        voucherOrder.setId(orderId);
-        voucherOrder.setUserId(userId);
-        voucherOrder.setVoucherId(voucherId);
-        //将订单放入阻塞队列
-        orderTasks.add(voucherOrder);
+//        //2.2为0，有资格，并保存相关信息到阻塞队列
+//        VoucherOrder voucherOrder = new VoucherOrder();
+//        //设置订单信息
+//        voucherOrder.setId(orderId);
+//        voucherOrder.setUserId(userId);
+//        voucherOrder.setVoucherId(voucherId);
+//        //将订单放入阻塞队列
+//        orderTasks.add(voucherOrder);
         //3.获取代理对象
         proxy=(IVoucherOrderService) AopContext.currentProxy();
 
@@ -339,7 +355,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .update();
         if(!success){
             //扣减失败
-            return Result.fail("库存不足");
+            log.error("库存不足");
+            return;
         }
         save(voucherOrder);
     }
